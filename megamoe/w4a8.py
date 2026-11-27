@@ -14,6 +14,7 @@ except ImportError:
 from .dcu_megamoe_opt.K3_fused.k3_fused import rank_barrier
 
 logger = logging.getLogger(__name__)
+SUPPORTS_GATHER_TOKEN_BOUND = True
 
 
 def _stage_w4a8_inputs(x, ids, weights, buffer):
@@ -81,12 +82,13 @@ def w4a8_mega_moe(y, l1_weights, l2_weights, sym_buffer,
                   cumulative_local_expert_recv_stats=None, *, activation_clamp=None,
                   combine_group_map=None, gemm_config=None, activation="silu",
                   max_routes_per_token_per_rank=None, max_dispatch_tokens=None,
-                  max_peer_tokens=None):
+                  max_peer_tokens=None, max_gather_tokens_per_peer=None):
     """Consume staged INT8 inputs and physical expert IDs in ``sym_buffer``.
 
     Weights use DeepGEMM's HIPC N32 packing and true per-channel scales.
     ``y.shape[0]`` is this rank's token count; ranks may have different counts.
     All ranks must call, including ranks with no local input tokens.
+    max_gather_tokens_per_peer bounds input rows on every EP peer for gather only.
     ``combine_group_map`` maps physical experts to their canonical EP rank
     for the two-level BF16 reduction, preserving baseline rounding under EPLB.
     ``activation='gelu'`` preserves Spark's BF16 GELU/mul/clamp/INT8 rounding
@@ -108,6 +110,10 @@ def w4a8_mega_moe(y, l1_weights, l2_weights, sym_buffer,
     if (y.dtype != torch.bfloat16 or y.device != p.buffer.device or not y.is_contiguous()
             or hidden != p.hidden or tokens > p.num_max_tokens_per_rank):
         raise ValueError("invalid W4A8 output shape, dtype, device or layout")
+    if max_gather_tokens_per_peer is not None and (
+            type(max_gather_tokens_per_peer) is not int or
+            not max(1, tokens) <= max_gather_tokens_per_peer <= p.num_max_tokens_per_rank):
+        raise ValueError("invalid W4A8 gather peer token bound")
     local_experts = p.num_experts // ranks
     intermediate = p.intermediate_hidden
     if gemm_config is None:
@@ -195,9 +201,13 @@ def w4a8_mega_moe(y, l1_weights, l2_weights, sym_buffer,
             logger.info("W4A8 workspace rank=%d capacity_rows=%d bytes=%d",
                         rank, rows, rows * (hidden + intermediate + 16 + 2 * max(hidden, 2 * intermediate)))
     _, routes, indices, x, scale, gate_up, act, act_scale, down = cached
-    if launch_capacity < p.num_max_tokens_per_rank:
+    gather_capacity = launch_capacity
+    if (max_gather_tokens_per_peer is not None and device_rows and inverse is not None
+            and getattr(w4a8_route_ext, "gather_routes", None) is not None):
+        gather_capacity = min(gather_capacity, max_gather_tokens_per_peer)
+    if gather_capacity < p.num_max_tokens_per_rank:
         w4a8_route_ext.gather_routes(p.buffer, offsets, routes, indices, x, scale, *args,
-                                    device_rows, inverse, route_weights, launch_capacity)
+                                    device_rows, inverse, route_weights, gather_capacity)
     else:
         w4a8_ext.gather_routes(p.buffer, offsets, routes, indices, x, scale, *args,
                                device_rows, inverse, route_weights)
