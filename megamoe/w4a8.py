@@ -252,8 +252,13 @@ def w4a8_mega_moe(y, l1_weights, l2_weights, sym_buffer,
             else:
                 w4a8_ext.scatter_rank_partials(p.buffer, inverse, route_weights, down, *args)
         else:
-            w4a8_ext.scatter_routes(p.buffer, routes, down, *args,
-                                   os.environ.get("MEGAMOE_W4A8_VECTOR_SCATTER", "1") == "1")
+            vectorized = os.environ.get("MEGAMOE_W4A8_VECTOR_SCATTER", "1") == "1"
+            if (device_rows and vectorized and args[:5] == (8, 512, 4096, 6, 4096)
+                    and tokens in (16, 512, 4096) and routes.numel() == 200640
+                    and hasattr(w4a8_route_ext, "scatter_routes")):
+                w4a8_route_ext.scatter_routes(p.buffer, routes, down, *args, True, offsets[-1:])
+            else:
+                w4a8_ext.scatter_routes(p.buffer, routes, down, *args, vectorized)
     rank_barrier(p, rank_idx=rank, num_ranks=ranks, barrier_signal_slot_base=20)
     if tokens:
         w4a8_ext.combine_routes(p.buffer, combine_group_map, y, *args,

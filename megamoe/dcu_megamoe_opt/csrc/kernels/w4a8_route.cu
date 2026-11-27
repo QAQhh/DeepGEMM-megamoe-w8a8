@@ -120,28 +120,33 @@ __global__ void gather_tokens_kernel(uint8_t* sym, RouteLayout p, const int* inv
     }
 }
 
-template<bool Vectorized>
+template<bool Vectorized, bool Live = false>
 __global__ void scatter_kernel(uint8_t* sym, RouteLayout p, const int* routes,
-                               const hip_bfloat16* y, int rows) {
-    const int row = blockIdx.x;
-    if (row >= rows) return;
-    const int task = routes[row];
-    if (task < 0) return;
-    const int source = task / (p.capacity * p.topk);
-    const int slot = task % (p.capacity * p.topk);
-    auto* peer = dcu_peer_sym_buffer_ptrs(sym)[source];
-    const int64_t combine_row = int64_t(slot % p.topk) * p.capacity + slot / p.topk;
-    auto* out = reinterpret_cast<hip_bfloat16*>(peer + p.combine_offset()) + combine_row * p.hidden;
-    if constexpr (Vectorized) {
-        union Pack { uint4 vector; uint16_t bits[8]; };
-        const auto* input = reinterpret_cast<const uint4*>(y + int64_t(row) * p.hidden);
-        auto* output = reinterpret_cast<uint4*>(out);
-        for (int c = threadIdx.x; c < p.hidden / 8; c += blockDim.x) {
-            output[c] = input[c];
+                               const hip_bfloat16* y, int rows, const int* padded_end = nullptr) {
+    const int end = Live ? min(*padded_end, rows) : rows;
+    const int capacity = Live ? 4096 : p.capacity;
+    const int topk = Live ? 6 : p.topk;
+    const int hidden = Live ? 4096 : p.hidden;
+    const int64_t offset = Live ? dcu_input_token_offset(8) + int64_t(4096) * (4096 + 4 + 6 * 12)
+                                : p.combine_offset();
+    for (int row = blockIdx.x; row < end; row += gridDim.x) {
+        const int task = routes[row];
+        if (task < 0) continue;
+        const int source = task / (capacity * topk);
+        const int slot = task % (capacity * topk);
+        auto* peer = dcu_peer_sym_buffer_ptrs(sym)[source];
+        const int64_t combine_row = int64_t(slot % topk) * capacity + slot / topk;
+        auto* out = reinterpret_cast<hip_bfloat16*>(peer + offset) + combine_row * hidden;
+        if constexpr (Vectorized) {
+            const auto* input = reinterpret_cast<const uint4*>(y + int64_t(row) * hidden);
+            auto* output = reinterpret_cast<uint4*>(out);
+            for (int c = threadIdx.x; c < hidden / 8; c += blockDim.x)
+                output[c] = input[c];
+        } else {
+            for (int c = threadIdx.x; c < hidden; c += blockDim.x)
+                out[c] = y[int64_t(row) * hidden + c];
         }
-    } else {
-        for (int c = threadIdx.x; c < p.hidden; c += blockDim.x)
-            out[c] = y[int64_t(row) * p.hidden + c];
+        if constexpr (!Live) return;
     }
 }
 
@@ -403,13 +408,26 @@ void gather_routes(torch::Tensor sym, torch::Tensor offsets, torch::Tensor route
 
 void scatter_routes(torch::Tensor sym, torch::Tensor routes, torch::Tensor y,
                     int ranks, int experts, int capacity, int topk, int hidden, int rank,
-                    bool vectorized) {
+                    bool vectorized, const std::optional<torch::Tensor>& padded_end) {
     const c10::cuda::CUDAGuard guard(sym.device());
     const auto p = layout(sym, ranks, experts, capacity, topk, hidden, rank);
     check_tensor(routes, sym, at::kInt, "routes");
     check_tensor(y, sym, at::kBFloat16, "y");
     TORCH_CHECK(y.dim() == 2 && y.size(0) == routes.numel() && y.size(1) == hidden,
                 "route scatter shape mismatch");
+    if (padded_end) {
+        check_tensor(*padded_end, sym, at::kInt, "padded_end");
+        TORCH_CHECK(padded_end->numel() == 1 && vectorized && ranks == 8 && experts == 512 &&
+                    capacity == 4096 && topk == 6 && hidden == 4096 &&
+                    reinterpret_cast<uintptr_t>(y.data_ptr()) % alignof(uint4) == 0,
+                    "unsupported live-row scatter layout");
+        if (routes.numel())
+            scatter_kernel<true, true><<<320, 256, 0, at::cuda::getCurrentHIPStream()>>>(
+                (uint8_t*)sym.data_ptr(), p, routes.data_ptr<int>(), (hip_bfloat16*)y.data_ptr(),
+                routes.numel(), padded_end->data_ptr<int>());
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "W4A8 live-row scatter launch failed");
+        return;
+    }
     if (routes.numel()) {
         if (vectorized) {
             scatter_kernel<true><<<routes.numel(), 256, 0, at::cuda::getCurrentHIPStream()>>>(
@@ -494,9 +512,18 @@ void scatter_rank_partials(torch::Tensor sym, torch::Tensor inverse,
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef W4A8_ROUTE_ONLY
+    m.def("scatter_routes", &scatter_routes, pybind11::arg("sym"), pybind11::arg("routes"),
+          pybind11::arg("y"), pybind11::arg("ranks"), pybind11::arg("experts"),
+          pybind11::arg("capacity"), pybind11::arg("topk"), pybind11::arg("hidden"),
+          pybind11::arg("rank"), pybind11::arg("vectorized"), pybind11::arg("padded_end") = std::nullopt);
     m.def("gather_routes", &gather_routes);
     m.def("scatter_rank_partials", &scatter_rank_partials);
 #else
+    m.def("scatter_routes", [](torch::Tensor sym, torch::Tensor routes, torch::Tensor y,
+                               int ranks, int experts, int capacity, int topk, int hidden,
+                               int rank, bool vectorized) {
+        scatter_routes(sym, routes, y, ranks, experts, capacity, topk, hidden, rank, vectorized, std::nullopt);
+    });
     m.def("gemm", &megamoe_w4a8::m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc);
     m.def("count_routes", &count_routes);
     m.def("gather_routes", [](torch::Tensor sym, torch::Tensor offsets, torch::Tensor routes,
@@ -507,7 +534,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         gather_routes(sym, offsets, routes, indices, x, scale, ranks, experts, capacity,
                       topk, hidden, rank, device_rows, inverse, route_weights);
     });
-    m.def("scatter_routes", &scatter_routes);
     m.def("scatter_rank_partials", [](torch::Tensor sym, torch::Tensor inverse,
                                     torch::Tensor weights, torch::Tensor down,
                                     int ranks, int experts, int capacity, int topk, int hidden, int rank) {
