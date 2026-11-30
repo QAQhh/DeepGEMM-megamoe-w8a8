@@ -15,6 +15,7 @@ from .dcu_megamoe_opt.K3_fused.k3_fused import rank_barrier
 
 logger = logging.getLogger(__name__)
 SUPPORTS_GATHER_TOKEN_BOUND = True
+SUPPORTS_CANONICAL_DISPATCH_TOKEN_BOUND = True
 
 
 def _stage_w4a8_inputs(x, ids, weights, buffer):
@@ -169,8 +170,20 @@ def w4a8_mega_moe(y, l1_weights, l2_weights, sym_buffer,
         if w4a8_route_ext is not None:
             launch_capacity = max_peer_tokens
     if max_dispatch_tokens is not None:
+        # The canonical combine still reads physical route slots. Its scatter
+        # consumes only the device-reported active rows, so both GEMMs can
+        # launch over a proven global token bound without truncating a group.
+        canonical_live_scatter = (
+            combine_group_map is not None
+            and args[:5] == (8, 512, 4096, 6, 4096)
+            and 0 < tokens <= p.num_max_tokens_per_rank
+            and rows == 200640
+            and getattr(w4a8_route_ext, "scatter_routes", None) is not None
+            and os.environ.get("MEGAMOE_W4A8_VECTOR_SCATTER", "1") == "1"
+        )
         if (type(max_dispatch_tokens) is not int or not tokens <= max_dispatch_tokens <= ranks * p.num_max_tokens_per_rank
-                or not device_rows or not rank_partials or gemm_config != ((64, 4), (64, 4))):
+                or not device_rows or not (rank_partials or canonical_live_scatter)
+                or gemm_config != ((64, 4), (64, 4))):
             raise ValueError("invalid bounded W4A8 launch contract")
         launch_rows = ((max_dispatch_tokens * route_bound + local_experts * (alignment - 1) + alignment - 1)
                        // alignment) * alignment
@@ -254,7 +267,7 @@ def w4a8_mega_moe(y, l1_weights, l2_weights, sym_buffer,
         else:
             vectorized = os.environ.get("MEGAMOE_W4A8_VECTOR_SCATTER", "1") == "1"
             if (device_rows and vectorized and args[:5] == (8, 512, 4096, 6, 4096)
-                    and tokens in (16, 512, 4096) and routes.numel() == 200640
+                    and 0 < tokens <= p.num_max_tokens_per_rank and routes.numel() == 200640
                     and hasattr(w4a8_route_ext, "scatter_routes")):
                 w4a8_route_ext.scatter_routes(p.buffer, routes, down, *args, True, offsets[-1:])
             else:
