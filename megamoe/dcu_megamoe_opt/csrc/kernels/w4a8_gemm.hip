@@ -724,7 +724,8 @@ template<
   int N_LOOP_NUM = 4,
   bool DIRECT_DWORDX4 = true,
   bool LDS_SWIZZLE = false,
-  bool VECTOR_A = false>
+  bool VECTOR_A = false,
+  bool QUANT_INT8_G32 = false>
 __global__ void __launch_bounds__(WARP_NUM * 64,1) W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_CONTIGUOUS(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
@@ -739,7 +740,8 @@ __global__ void __launch_bounds__(WARP_NUM * 64,1) W4A8_I8_PERCHANNEL_MARLIN_HIP
   uint32_t stride_bse,
   uint32_t stride_bsn,
   uint32_t stride_bsk,
-  uint32_t num_experts
+  uint32_t num_experts,
+  float* __restrict__ output_scale = nullptr
 ) {
   const int bidx = blockIdx.z;
   const int bidy = blockIdx.y;
@@ -833,7 +835,65 @@ __global__ void __launch_bounds__(WARP_NUM * 64,1) W4A8_I8_PERCHANNEL_MARLIN_HIP
           packed_store_value;
     };
 
-    if (full_contiguous_block) {
+    if constexpr (QUANT_INT8_G32) {
+      int8_t* out_i8 = reinterpret_cast<int8_t*>(output);
+      constexpr int warps_n = BLOCK_SIZE_N / WARP_N;
+      const int num_groups = (size_n / (BLOCK_SIZE_N * n_loop_num)) * warps_n;
+      #pragma unroll
+      for (int min_tile_m = 0; min_tile_m < (WARP_M / mfma_m); min_tile_m++) {
+        const int row = block_m_base + warp_m_id * WARP_M + min_tile_m * mfma_m + row_id;
+        if (!full_contiguous_block && !(row < size_m && m_indices[row] == expert_id)) {
+          continue;
+        }
+        const float a_scale_value = input_scale[row * stride_asm];
+        const int tile_idx = min_tile_m * (WARP_N / mfma_n);
+        float local_max = 0.0f;
+        #pragma unroll
+        for (int n_loop = 0; n_loop < n_loop_num; n_loop++) {
+          #pragma unroll
+          for (int reg_id = 0; reg_id < 4; reg_id++) {
+            #pragma unroll
+            for (int pair_id = 0; pair_id < 2; pair_id++) {
+              const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+              const float scaled =
+                  static_cast<float>(acc) * a_scale_value *
+                  b_scale_dwordx4[n_loop][reg_id * 2 + pair_id];
+              local_max = fmaxf(local_max, fabsf(scaled));
+            }
+          }
+        }
+        local_max = fmaxf(local_max, __shfl_xor(local_max, 16, 64));
+        local_max = fmaxf(local_max, __shfl_xor(local_max, 32, 64));
+        const float scale = fmaxf(local_max * (1.0f / 127.0f), 1e-8f);
+        const float inv_scale = 1.0f / scale;
+        #pragma unroll
+        for (int n_loop = 0; n_loop < n_loop_num; n_loop++) {
+          union { int64_t v; int8_t c[8]; } packed;
+          #pragma unroll
+          for (int reg_id = 0; reg_id < 4; reg_id++) {
+            #pragma unroll
+            for (int pair_id = 0; pair_id < 2; pair_id++) {
+              const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+              const float scaled =
+                  static_cast<float>(acc) * a_scale_value *
+                  b_scale_dwordx4[n_loop][reg_id * 2 + pair_id];
+              int qi = __float2int_rn(scaled * inv_scale);
+              qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+              packed.c[reg_id * 2 + pair_id] = static_cast<int8_t>(qi);
+            }
+          }
+          const int n_index = bidy * BLOCK_SIZE_N * n_loop_num +
+                              BLOCK_SIZE_N * n_loop +
+                              warp_n_id * WARP_N + col_id * 8;
+          *reinterpret_cast<int64_t*>(
+              &out_i8[static_cast<int64_t>(row) * size_n + n_index]) = packed.v;
+        }
+        if (col_id == 0) {
+          output_scale[static_cast<int64_t>(row) * num_groups +
+                       bidy * warps_n + warp_n_id] = scale;
+        }
+      }
+    } else if (full_contiguous_block) {
       #pragma unroll
       for (int n_loop = 0; n_loop < n_loop_num; n_loop++) {
         #pragma unroll
@@ -857,8 +917,8 @@ __global__ void __launch_bounds__(WARP_NUM * 64,1) W4A8_I8_PERCHANNEL_MARLIN_HIP
   }
 }
 
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool LDS_SWIZZLE = false, bool VECTOR_A = false>
-void launch_w4a8_hipc_contiguous_direct(const GemmParams_w4a8_contiguous<T,T_hidden>& params) {
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool LDS_SWIZZLE = false, bool VECTOR_A = false, bool QUANT_INT8_G32 = false>
+void launch_w4a8_hipc_contiguous_direct(const GemmParams_w4a8_contiguous<T,T_hidden>& params, float* output_scale = nullptr) {
     constexpr int WARP_NUM = (BLOCK_SIZE_M / WARP_M) * (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
     constexpr int GROUP_N = 1;
     constexpr int GROUP_K = 1;
@@ -871,7 +931,7 @@ void launch_w4a8_hipc_contiguous_direct(const GemmParams_w4a8_contiguous<T,T_hid
    hipLaunchKernelGGL(( W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_CONTIGUOUS<
         T_hidden, char, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
         WARP_M, WARP_N, WARP_K, GROUP_N, GROUP_K, STAGES, N_LOOP_NUM,
-        DIRECT_DWORDX4, LDS_SWIZZLE, VECTOR_A>), dim3(gridDim), dim3(blockDim), shared_mem_size, stream, 
+        DIRECT_DWORDX4, LDS_SWIZZLE, VECTOR_A, QUANT_INT8_G32>), dim3(gridDim), dim3(blockDim), shared_mem_size, stream, 
         params.ptr_A,
         params.ptr_B0,
         params.ptr_C,
@@ -885,7 +945,8 @@ void launch_w4a8_hipc_contiguous_direct(const GemmParams_w4a8_contiguous<T,T_hid
         params.stride_bse,
         params.stride_bsn,
         params.stride_bsk,
-        params.num_experts);
+        params.num_experts,
+        output_scale);
 }
 namespace megamoe_w4a8 {
 
@@ -1025,6 +1086,61 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
   }
   DG_HIP_CHECK(hipGetLastError());
   return output;
+}
+
+torch::Tensor m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc_int8_g32(
+  torch::Tensor input,
+  torch::Tensor b_qweight,
+  torch::Tensor output_i8,
+  torch::Tensor output_scales,
+  torch::Tensor a_scale,
+  torch::Tensor b_scale,
+  torch::Tensor m_indices,
+  int mode) {
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output_i8.is_cuda() &&
+                  output_scales.is_cuda() && a_scale.is_cuda() && b_scale.is_cuda() && m_indices.is_cuda(),
+              "gemm_int8_g32 expects CUDA tensors");
+  TORCH_CHECK(input.scalar_type() == at::ScalarType::Char && b_qweight.scalar_type() == at::ScalarType::Char);
+  TORCH_CHECK(output_i8.scalar_type() == at::ScalarType::Char, "output_i8 must be int8");
+  TORCH_CHECK(output_scales.scalar_type() == at::ScalarType::Float, "output_scales must be float32");
+  TORCH_CHECK(output_i8.dim() == 2 && output_i8.size(1) % 512 == 0);
+  const int num_groups = (output_i8.size(1) / 512) * 4;
+  TORCH_CHECK(output_scales.dim() == 2 && output_scales.size(0) == output_i8.size(0) &&
+              output_scales.size(1) == num_groups, "output_scales shape mismatch");
+  TORCH_CHECK(input.is_contiguous() && b_qweight.is_contiguous() && output_i8.is_contiguous() &&
+              output_scales.is_contiguous() && a_scale.is_contiguous() && b_scale.is_contiguous() && m_indices.is_contiguous());
+
+  if (input.size(0) == 0) return output_i8;
+  const int size_m = input.size(0);
+  const int size_k = input.size(1);
+  const int size_n = output_i8.size(1);
+  const int stride_asm = a_scale.dim() == 1 ? 1 : a_scale.stride(0);
+  const int stride_bsk = b_scale.dim() == 2 ? 1 : b_scale.stride(2);
+
+  GemmParams_w4a8_contiguous<char, bhalf_t> params(
+      reinterpret_cast<const char*>(input.data_ptr<int8_t>()),
+      reinterpret_cast<const char*>(b_qweight.data_ptr<int8_t>()),
+      reinterpret_cast<bhalf_t*>(output_i8.data_ptr<int8_t>()),
+      a_scale.data_ptr<float>(),
+      b_scale.data_ptr<float>(),
+      m_indices.data_ptr<int32_t>(),
+      size_m, size_n, size_k,
+      stride_asm, b_scale.stride(0), b_scale.stride(1), stride_bsk,
+      b_qweight.size(0));
+
+  if (mode == 20644) {
+    launch_w4a8_hipc_contiguous_direct<64, 128, 64, 64, 32, 64, 2, char, bhalf_t, 4, true, true, false, true>(
+        params, output_scales.data_ptr<float>());
+  } else if (mode == 10644 || mode == 1002) {
+    launch_w4a8_hipc_contiguous_direct<64, 128, 64, 64, 32, 64, 2, char, bhalf_t, 4, true, false, false, true>(
+        params, output_scales.data_ptr<float>());
+  } else {
+    TORCH_CHECK(false, "gemm_int8_g32 supports mode 10644 / 20644, got ", mode);
+  }
+  DG_HIP_CHECK(hipGetLastError());
+  return output_i8;
 }
 
 }
