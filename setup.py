@@ -182,6 +182,8 @@ def get_ext_modules():
                 sources=[
                     os.path.join(opt_root, 'csrc', 'kernels', 'w4a8_gemm.cu'),
                     os.path.join(opt_root, 'csrc', 'kernels', 'w4a8_route.cu'),
+                    os.path.join(opt_root, 'csrc', 'kernels', 'w4a8_epilogue.cu'),
+                    os.path.join(opt_root, 'csrc', 'kernels', 'w4a8_peer_comm.cu'),
                 ],
                 include_dirs=build_include_dirs,
                 libraries=build_libraries,
