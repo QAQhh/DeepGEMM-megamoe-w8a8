@@ -661,7 +661,7 @@ template<
   bool DIRECT_DWORDX4 = true,
   bool LDS_SWIZZLE = false,
   bool VECTOR_A = false, bool PeerStore = false>
-__global__ void __launch_bounds__(WARP_NUM * 64,1) x3_w4a8_epilogue(
+__global__ void __launch_bounds__(WARP_NUM * 64,1) peer_store_w4a8_epilogue(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
   scalar_t* __restrict__ output,
@@ -809,7 +809,7 @@ extern "C" __attribute__((visibility("default"))) int megamoe_down_gemm(const ch
                            int direct,int nloop,hipStream_t stream) {
     if(rows<=0 || n!=4096 || k%128 || experts<=0 || (direct && (!sym || !route))) return -1;
     const dim3 block(256);
-#define RUN(NL,D) hipLaunchKernelGGL((x3_w4a8_epilogue<bhalf_t,char,4,64,128,64,64,32,64,1,1,2,NL,true,false,false,D>),dim3(1,n/(128*NL),(rows+63)/64),block,8192,stream,x,w,y,sx,sw,ids,rows,n,k,1,n,1,1,experts,sym,route)
+#define RUN(NL,D) hipLaunchKernelGGL((peer_store_w4a8_epilogue<bhalf_t,char,4,64,128,64,64,32,64,1,1,2,NL,true,false,false,D>),dim3(1,n/(128*NL),(rows+63)/64),block,8192,stream,x,w,y,sx,sw,ids,rows,n,k,1,n,1,1,experts,sym,route)
     if(nloop==4){if(direct){RUN(4,true);}else{RUN(4,false);}}
     else if(nloop==2){if(direct){RUN(2,true);}else{RUN(2,false);}}
     else return -2;

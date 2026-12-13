@@ -89,37 +89,50 @@ __global__ void gather_kernel(uint8_t* sym, RouteLayout p, const int* routes,
 }
 
 // Read each peer token once and fan it out to this rank's expert rows.
-__global__ void gather_tokens_kernel(uint8_t* sym, RouteLayout p, const int* inverse,
+__global__ void __launch_bounds__(64) gather_tokens_kernel(uint8_t* sym, RouteLayout p, const int* inverse,
                                      int4* x, float* scales) {
     const int source = (blockIdx.x + p.rank) & 7;
     const int token = blockIdx.x >> 3;
     const int task_base = (source * p.capacity + token) * p.topk;
-    unsigned slots = 0;
+    int rows_reg[16];
+    int nrows = 0;
+    #pragma unroll 6
     for (int slot = 0; slot < p.topk; ++slot) {
-        if (inverse[task_base + slot] >= 0) slots |= 1u << slot;
+        const int r = inverse[task_base + slot];
+        if (r >= 0) rows_reg[nrows++] = r;
     }
-    if (!slots) return;
+    if (nrows == 0) return;
     auto* peer = dcu_peer_sym_buffer_ptrs(sym)[source];
     const int vectors_per_row = p.hidden / 16;
     const auto* input = reinterpret_cast<const int4*>(peer + p.input_offset()) +
         int64_t(token) * vectors_per_row;
-    for (int column = threadIdx.x; column < vectors_per_row; column += blockDim.x) {
-        const int4 value = input[column];
-        unsigned remaining = slots;
-        do {
-            const int slot = __builtin_ctz(remaining);
-            remaining &= remaining - 1;
-            const int row = inverse[task_base + slot];
-            x[int64_t(row) * vectors_per_row + column] = value;
-        } while (remaining);
+    if (vectors_per_row == 256) {
+        const int c0 = threadIdx.x;
+        const int4 v0 = input[c0];
+        const int4 v1 = input[c0 + 64];
+        const int4 v2 = input[c0 + 128];
+        const int4 v3 = input[c0 + 192];
+        __builtin_amdgcn_sched_barrier(0);
+        for (int i = 0; i < nrows; ++i) {
+            int4* dst = x + int64_t(rows_reg[i]) * 256;
+            dst[c0] = v0;
+            dst[c0 + 64] = v1;
+            dst[c0 + 128] = v2;
+            dst[c0 + 192] = v3;
+        }
+    } else {
+        for (int column = threadIdx.x; column < vectors_per_row; column += 64) {
+            const int4 value = input[column];
+            for (int i = 0; i < nrows; ++i) {
+                x[int64_t(rows_reg[i]) * vectors_per_row + column] = value;
+            }
+        }
     }
     if (threadIdx.x == 0) {
         const float scale = reinterpret_cast<const float*>(peer + p.scale_offset())[token];
-        do {
-            const int slot = __builtin_ctz(slots);
-            slots &= slots - 1;
-            scales[inverse[task_base + slot]] = scale;
-        } while (slots);
+        for (int i = 0; i < nrows; ++i) {
+            scales[rows_reg[i]] = scale;
+        }
     }
 }
 
@@ -385,7 +398,7 @@ torch::Tensor count_routes(torch::Tensor sym, int ranks, int experts, int capaci
                             int topk, int hidden, int rank, int alignment) {
     const c10::cuda::CUDAGuard guard(sym.device());
     const auto p = layout(sym, ranks, experts, capacity, topk, hidden, rank);
-    TORCH_CHECK(alignment == 64 || alignment == 128 || alignment == 256, "invalid route alignment");
+    TORCH_CHECK(alignment == 16 || alignment == 32 || alignment == 64 || alignment == 128 || alignment == 256, "invalid route alignment");
     auto counts = torch::zeros({experts / ranks}, sym.options().dtype(torch::kInt32));
     auto offsets = torch::empty({experts / ranks + 1}, counts.options());
     const auto stream = at::cuda::getCurrentHIPStream();
@@ -438,7 +451,7 @@ void gather_routes(torch::Tensor sym, torch::Tensor offsets, torch::Tensor route
     if (launch_capacity == -1) launch_capacity = capacity;
     TORCH_CHECK(launch_capacity > 0 && launch_capacity <= capacity);
     if (rows && device_rows && inverse_ptr && topk <= 32) {
-        gather_tokens_kernel<<<ranks * launch_capacity, 128, 0, stream>>>(
+        gather_tokens_kernel<<<ranks * launch_capacity, 64, 0, stream>>>(
             (uint8_t*)sym.data_ptr(), p, inverse_ptr,
             reinterpret_cast<int4*>(x.data_ptr<int8_t>()), scales.data_ptr<float>());
     } else if (rows) {
@@ -449,6 +462,153 @@ void gather_routes(torch::Tensor sym, torch::Tensor offsets, torch::Tensor route
     TORCH_CHECK(hipGetLastError() == hipSuccess, "W4A8 route gather launch failed");
 }
 
+__global__ void __launch_bounds__(256) stage_routes_topk6_kernel(
+        uint8_t* sym, RouteLayout p, int* __restrict__ counts,
+        int* __restrict__ staged, int* __restrict__ inverse,
+        float* __restrict__ route_weights, int launch_capacity) {
+    const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int tasks_per_peer = launch_capacity * 6;
+    if (idx >= 8 * tasks_per_peer) return;
+    const int source = idx / tasks_per_peer;
+    const int slot = idx - source * tasks_per_peer;
+    const int task = (source * p.capacity) * 6 + slot;
+    auto* peer = dcu_peer_sym_buffer_ptrs(sym)[source];
+    if ((slot / 6) >= *dcu_runtime_num_tokens_ptr(peer, 8)) {
+        staged[task] = -1;
+        inverse[task] = -1;
+        return;
+    }
+    const int64_t expert = reinterpret_cast<const int64_t*>(peer + p.ids_offset())[slot];
+    const int local_experts = p.experts / 8;
+    const int base_expert = p.rank * local_experts;
+    if (expert < base_expert || expert >= base_expert + local_experts) {
+        staged[task] = -1;
+        inverse[task] = -1;
+        return;
+    }
+    const int local = int(expert) - base_expert;
+    route_weights[task] = reinterpret_cast<const float*>(peer + p.weights_offset())[slot];
+    const int pos = atomicAdd(counts + local, 1);
+    staged[task] = (pos << 6) | local;
+}
+
+__global__ void __launch_bounds__(64) wave64_offsets_and_reset_kernel(
+        int* __restrict__ counts, int* __restrict__ offsets,
+        int local_experts, int alignment) {
+    const int tid = int(threadIdx.x);
+    int c = 0;
+    if (tid < local_experts) {
+        c = counts[tid];
+        counts[tid] = 0;
+    }
+    const int padded = (c + alignment - 1) & ~(alignment - 1);
+    int prefix = padded;
+    #pragma unroll
+    for (int d = 1; d < 64; d <<= 1) {
+        const int n = __shfl_up(prefix, d, 64);
+        if (tid >= d) prefix += n;
+    }
+    if (tid < local_experts) {
+        offsets[tid] = prefix - padded;
+    }
+    if (tid == local_experts - 1) {
+        offsets[local_experts] = prefix;
+    }
+}
+
+__global__ void __launch_bounds__(64) gather_tokens_resolved_h4096_topk6_kernel(
+        uint8_t* sym, RouteLayout p,
+        const int* __restrict__ offsets,
+        const int* __restrict__ staged,
+        int* __restrict__ inverse,
+        int4* __restrict__ x,
+        float* __restrict__ scales,
+        int total_tokens) {
+    const int c0 = int(threadIdx.x);
+    for (int blk = int(blockIdx.x); blk < total_tokens; blk += int(gridDim.x)) {
+        const int source = (blk + p.rank) & 7;
+        const int token = blk >> 3;
+        const int task_base = (source * p.capacity + token) * 6;
+        int rows_reg[6];
+        int nrows = 0;
+        #pragma unroll
+        for (int slot = 0; slot < 6; ++slot) {
+            const int tagged = staged[task_base + slot];
+            if (tagged >= 0) {
+                const int row = offsets[tagged & 63] + (tagged >> 6);
+                rows_reg[nrows++] = row;
+                if (c0 == 0) inverse[task_base + slot] = row;
+            }
+        }
+        if (nrows == 0) continue;
+        auto* peer = dcu_peer_sym_buffer_ptrs(sym)[source];
+        const auto* input = reinterpret_cast<const int4*>(peer + p.input_offset()) + int64_t(token) * 256;
+        const int4 v0 = input[c0];
+        const int4 v1 = input[c0 + 64];
+        const int4 v2 = input[c0 + 128];
+        const int4 v3 = input[c0 + 192];
+        const float sc = (c0 == 0) ? reinterpret_cast<const float*>(peer + p.scale_offset())[token] : 0.0f;
+        __builtin_amdgcn_sched_barrier(0);
+        for (int i = 0; i < nrows; ++i) {
+            int4* dst = x + int64_t(rows_reg[i]) * 256;
+            dst[c0] = v0;
+            dst[c0 + 64] = v1;
+            dst[c0 + 128] = v2;
+            dst[c0 + 192] = v3;
+            if (c0 == 0) scales[rows_reg[i]] = sc;
+        }
+    }
+}
+void prepare_and_gather_routes(
+        torch::Tensor sym, torch::Tensor counts, torch::Tensor offsets,
+        torch::Tensor staged, torch::Tensor inverse, torch::Tensor route_weights,
+        torch::Tensor x, torch::Tensor scales,
+        int ranks, int experts, int capacity, int topk, int hidden, int rank,
+        int alignment, int launch_capacity, int max_blocks = 0) {
+    const c10::cuda::CUDAGuard guard(sym.device());
+    const auto p = layout(sym, ranks, experts, capacity, topk, hidden, rank);
+    TORCH_CHECK(ranks == 8 && topk == 6 && hidden == 4096 && experts / ranks <= 64,
+                "prepare_and_gather_routes requires EP8, topk=6, hidden=4096, <=64 local experts");
+    TORCH_CHECK(alignment == 16 || alignment == 32 || alignment == 64 || alignment == 128 || alignment == 256,
+                "invalid route alignment");
+    check_tensor(counts, sym, at::kInt, "counts");
+    check_tensor(offsets, sym, at::kInt, "offsets");
+    check_tensor(staged, sym, at::kInt, "staged");
+    check_tensor(inverse, sym, at::kInt, "inverse");
+    check_tensor(route_weights, sym, at::kFloat, "route_weights");
+    check_tensor(x, sym, at::kChar, "x");
+    check_tensor(scales, sym, at::kFloat, "scales");
+    const int local_experts = experts / ranks;
+    const int64_t inv_need = int64_t(ranks) * capacity * topk;
+    TORCH_CHECK(counts.numel() == local_experts && offsets.numel() == local_experts + 1,
+                "counts/offsets shape mismatch");
+    TORCH_CHECK(staged.numel() >= inv_need && inverse.numel() == inv_need &&
+                route_weights.numel() == inv_need,
+                "staged/inverse/route_weights shape mismatch");
+    TORCH_CHECK(x.dim() == 2 && x.size(1) == hidden && scales.numel() == x.size(0),
+                "x/scales shape mismatch");
+    if (launch_capacity == -1) launch_capacity = capacity;
+    TORCH_CHECK(launch_capacity > 0 && launch_capacity <= capacity, "invalid launch_capacity");
+    const auto stream = at::cuda::getCurrentHIPStream();
+    const int total_slots = 8 * launch_capacity * 6;
+    stage_routes_topk6_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+        (uint8_t*)sym.data_ptr(), p, counts.data_ptr<int>(),
+        staged.data_ptr<int>(), inverse.data_ptr<int>(),
+        route_weights.data_ptr<float>(), launch_capacity);
+    wave64_offsets_and_reset_kernel<<<1, 64, 0, stream>>>(
+        counts.data_ptr<int>(), offsets.data_ptr<int>(), local_experts, alignment);
+    const int total_tokens = 8 * launch_capacity;
+    int grid = total_tokens;
+    if (max_blocks > 0 && max_blocks < grid) grid = max_blocks;
+    if (x.size(0) > 0 && grid > 0) {
+        gather_tokens_resolved_h4096_topk6_kernel<<<grid, 64, 0, stream>>>(
+            (uint8_t*)sym.data_ptr(), p, offsets.data_ptr<int>(),
+            staged.data_ptr<int>(), inverse.data_ptr<int>(),
+            reinterpret_cast<int4*>(x.data_ptr<int8_t>()),
+            scales.data_ptr<float>(), total_tokens);
+    }
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "W4A8 prepare_and_gather_routes launch failed");
+}
 void scatter_routes(torch::Tensor sym, torch::Tensor routes, torch::Tensor y,
                     int ranks, int experts, int capacity, int topk, int hidden, int rank,
                     bool vectorized, const std::optional<torch::Tensor>& padded_end) {
@@ -550,6 +710,283 @@ void scatter_rank_partials(torch::Tensor sym, torch::Tensor inverse,
             (const uint4*)down.data_ptr());
     }
     TORCH_CHECK(hipGetLastError() == hipSuccess, "W4A8 rank-partial scatter launch failed");
+}
+
+
+template<int TopK>
+__global__ void __launch_bounds__(256) send_int8_partials_kernel(
+        uint8_t* sym, RouteLayout p,
+        const int* __restrict__ inverse,
+        const float* __restrict__ route_weights,
+        const uint4* __restrict__ down,
+        int total_tasks) {
+    __shared__ float s_scales[64];
+    const int tid = int(threadIdx.x);
+    const int vectors_per_row = p.hidden / 8;
+    const int num_blocks256 = p.hidden / 256;
+
+    for (int blk = int(blockIdx.x); blk < total_tasks; blk += int(gridDim.x)) {
+        const int source = (blk + p.rank) & 7;
+        const int token = blk >> 3;
+        const int task_base = (source * p.capacity + token) * TopK;
+        unsigned slot_mask = 0;
+        #pragma unroll
+        for (int slot = 0; slot < TopK; ++slot) {
+            if (inverse[task_base + slot] >= 0) slot_mask |= 1u << slot;
+        }
+        if (!slot_mask) continue;
+
+        auto* peer = dcu_peer_sym_buffer_ptrs(sym)[source];
+        const int64_t dst_slot = int64_t(p.rank) * p.capacity + token;
+        auto* dst_q = reinterpret_cast<uint2*>(peer + p.combine_offset()) + dst_slot * vectors_per_row;
+        auto* dst_s = reinterpret_cast<float*>(
+            peer + p.combine_offset() + int64_t(p.ranks) * p.capacity * p.hidden) + dst_slot * num_blocks256;
+
+        for (int col8 = tid; col8 < vectors_per_row; col8 += 256) {
+            float partial[8] = {};
+            unsigned slots = slot_mask;
+            do {
+                const int slot = __builtin_ctz(slots);
+                slots &= slots - 1;
+                const int row = inverse[task_base + slot];
+                union Pack { uint4 vector; uint16_t bits[8]; } value;
+                value.vector = down[int64_t(row) * vectors_per_row + col8];
+                const float weight = route_weights[task_base + slot];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    partial[i] = fmaf(bf16_bits_to_float(value.bits[i]), weight, partial[i]);
+            } while (slots);
+
+            float amax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                partial[i] = bf16_bits_to_float(float_to_bf16_bits(partial[i]));
+                amax = fmaxf(amax, fabsf(partial[i]));
+            }
+            // 32 consecutive threads cover 32 * 8 = 256 columns exactly.
+            #pragma unroll
+            for (int sh = 16; sh >= 1; sh >>= 1) {
+                amax = fmaxf(amax, __shfl_xor(amax, sh, 32));
+            }
+            const float scale = amax * (1.0f / 127.0f);
+            const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            union QPack { uint2 u2; int8_t c[8]; } qv;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int qi = __float2int_rn(partial[i] * inv_scale);
+                qi = max(-127, min(127, qi));
+                qv.c[i] = static_cast<int8_t>(qi);
+            }
+            dst_q[col8] = qv.u2;
+            if ((tid & 31) == 0) {
+                const int b256 = col8 >> 5;
+                if (b256 < 64) s_scales[b256] = scale;
+                else dst_s[b256] = scale;
+            }
+        }
+        __syncthreads();
+        if (num_blocks256 <= 64 && (num_blocks256 & 3) == 0) {
+            const int vec4s = num_blocks256 >> 2;
+            if (tid < vec4s) {
+                reinterpret_cast<float4*>(dst_s)[tid] = reinterpret_cast<const float4*>(s_scales)[tid];
+            }
+        } else if (tid < min(num_blocks256, 64)) {
+            dst_s[tid] = s_scales[tid];
+        }
+        __syncthreads();
+    }
+}
+
+template<int TopK>
+__global__ void __launch_bounds__(256) receive_int8_partials_kernel(
+        const uint8_t* __restrict__ sym, RouteLayout p,
+        const uint4* __restrict__ shared_out,
+        float routed_scale,
+        uint4* __restrict__ y) {
+    asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
+    const int token = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int local_experts = p.experts / 8;
+    const auto* ids = reinterpret_cast<const int64_t*>(sym + p.ids_offset()) + int64_t(token) * TopK;
+    unsigned owner_mask = 0;
+    #pragma unroll
+    for (int slot = 0; slot < TopK; ++slot) {
+        const int64_t expert = ids[slot];
+        if (expert >= 0 && expert < p.experts) {
+            const int owner = int(expert) / local_experts;
+            owner_mask |= (1u << owner);
+        }
+    }
+
+    const int vec16_per_row = p.hidden / 16;
+    const int num_blocks256 = p.hidden / 256;
+    const auto* local_q = reinterpret_cast<const int4*>(sym + p.combine_offset());
+    const auto* local_s = reinterpret_cast<const float*>(
+        sym + p.combine_offset() + int64_t(p.ranks) * p.capacity * p.hidden);
+
+    for (int c16 = tid; c16 < vec16_per_row; c16 += 256) {
+        float total[16] = {};
+        const int b256 = c16 >> 4;
+        unsigned owners = owner_mask;
+        while (owners) {
+            const int owner = __builtin_ctz(owners);
+            owners &= owners - 1;
+            const int64_t slot_idx = int64_t(owner) * p.capacity + token;
+            union Q16 { int4 v; int8_t c[16]; } qv;
+            qv.v = local_q[slot_idx * vec16_per_row + c16];
+            const float sc = local_s[slot_idx * num_blocks256 + b256];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                total[i] = fmaf(static_cast<float>(qv.c[i]), sc, total[i]);
+            }
+        }
+        const int64_t out_vec8 = int64_t(token) * (vec16_per_row * 2) + int64_t(c16) * 2;
+        if (shared_out != nullptr) {
+            union Pack { uint4 vector; uint16_t bits[8]; } sh0, sh1;
+            sh0.vector = shared_out[out_vec8];
+            sh1.vector = shared_out[out_vec8 + 1];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                total[i] = fmaf(total[i], routed_scale, bf16_bits_to_float(sh0.bits[i]));
+                total[i + 8] = fmaf(total[i + 8], routed_scale, bf16_bits_to_float(sh1.bits[i]));
+            }
+        } else if (routed_scale != 1.0f) {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) total[i] *= routed_scale;
+        }
+        union Pack { uint4 vector; uint16_t bits[8]; } out0, out1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out0.bits[i] = float_to_bf16_bits(total[i]);
+            out1.bits[i] = float_to_bf16_bits(total[i + 8]);
+        }
+        y[out_vec8] = out0.vector;
+        y[out_vec8 + 1] = out1.vector;
+    }
+}
+
+__global__ void __launch_bounds__(256) send_int8_partials_h4096_topk6_kernel(
+        uint8_t* sym, RouteLayout p,
+        const int* __restrict__ inverse,
+        const float* __restrict__ route_weights,
+        const uint4* __restrict__ down,
+        int total_tasks) {
+    const int tid = int(threadIdx.x);
+    for (int blk = int(blockIdx.x); blk < total_tasks; blk += int(gridDim.x)) {
+        const int source = (blk + p.rank) & 7;
+        const int token = blk >> 3;
+        const int task_base = (source * p.capacity + token) * 6;
+        unsigned slot_mask = 0u;
+        #pragma unroll
+        for (int slot = 0; slot < 6; ++slot) {
+            if (inverse[task_base + slot] >= 0) slot_mask |= (1u << slot);
+        }
+        if (!slot_mask) continue;
+
+        auto* peer = dcu_peer_sym_buffer_ptrs(sym)[source];
+        const int64_t dst_slot = int64_t(p.rank) * p.capacity + token;
+        auto* dst_q = reinterpret_cast<uint2*>(peer + p.combine_offset()) + dst_slot * 512;
+        auto* dst_s = reinterpret_cast<float*>(
+            peer + p.combine_offset() + int64_t(p.ranks) * p.capacity * 4096) + dst_slot * 16;
+
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int col8 = tid + pass * 256;
+            float partial[8] = {};
+            unsigned slots = slot_mask;
+            do {
+                const int slot = __builtin_ctz(slots);
+                slots &= slots - 1;
+                const int row = inverse[task_base + slot];
+                union Pack { uint4 vector; uint16_t bits[8]; } value;
+                value.vector = down[int64_t(row) * 512 + col8];
+                const float weight = route_weights[task_base + slot];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    partial[i] = fmaf(bf16_bits_to_float(value.bits[i]), weight, partial[i]);
+            } while (slots);
+
+            float amax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                partial[i] = bf16_bits_to_float(float_to_bf16_bits(partial[i]));
+                amax = fmaxf(amax, fabsf(partial[i]));
+            }
+            #pragma unroll
+            for (int sh = 16; sh >= 1; sh >>= 1) {
+                amax = fmaxf(amax, __shfl_xor(amax, sh, 32));
+            }
+            const float scale = amax * (1.0f / 127.0f);
+            const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            union QPack { uint2 u2; int8_t c[8]; } qv;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int qi = __float2int_rn(partial[i] * inv_scale);
+                qi = max(-127, min(127, qi));
+                qv.c[i] = static_cast<int8_t>(qi);
+            }
+            dst_q[col8] = qv.u2;
+            if ((tid & 31) == 0) {
+                dst_s[col8 >> 5] = scale;
+            }
+        }
+    }
+}
+void send_int8_partials(torch::Tensor sym, torch::Tensor inverse,
+                        torch::Tensor route_weights, torch::Tensor down,
+                        int ranks, int experts, int capacity, int topk, int hidden, int rank,
+                        int launch_capacity = -1, int max_blocks = 0) {
+    const c10::cuda::CUDAGuard guard(sym.device());
+    const auto p = layout(sym, ranks, experts, capacity, topk, hidden, rank);
+    check_tensor(inverse, sym, at::kInt, "inverse");
+    check_tensor(route_weights, sym, at::kFloat, "route_weights");
+    check_tensor(down, sym, at::kBFloat16, "down");
+    TORCH_CHECK(topk == 6 && hidden % 256 == 0 &&
+                inverse.numel() == int64_t(ranks) * capacity * topk &&
+                route_weights.numel() == inverse.numel() &&
+                down.dim() == 2 && down.size(1) == hidden, "invalid int8-partial send shape");
+    const int64_t need = combine_token_offset(ranks, experts, capacity, topk, hidden) +
+                         int64_t(ranks) * capacity * (int64_t(hidden) + int64_t(hidden / 256) * 4);
+    TORCH_CHECK(sym.numel() >= need, "symm buffer too small for int8 partials");
+    if (launch_capacity == -1) launch_capacity = capacity;
+    TORCH_CHECK(launch_capacity > 0 && launch_capacity <= capacity);
+    const int total_tasks = ranks * launch_capacity;
+    int grid = total_tasks;
+    if (max_blocks > 0 && max_blocks < grid) grid = max_blocks;
+    if (hidden == 4096) {
+        send_int8_partials_h4096_topk6_kernel<<<grid, 256, 0, at::cuda::getCurrentHIPStream()>>>(
+            (uint8_t*)sym.data_ptr(), p, inverse.data_ptr<int>(), route_weights.data_ptr<float>(),
+            (const uint4*)down.data_ptr(), total_tasks);
+    } else {
+        send_int8_partials_kernel<6><<<grid, 256, 0, at::cuda::getCurrentHIPStream()>>>(
+            (uint8_t*)sym.data_ptr(), p, inverse.data_ptr<int>(), route_weights.data_ptr<float>(),
+            (const uint4*)down.data_ptr(), total_tasks);
+    }
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "W4A8 send_int8_partials launch failed");
+}
+
+void receive_int8_partials(torch::Tensor sym, torch::Tensor y,
+                           const std::optional<torch::Tensor>& shared_out,
+                           float routed_scale,
+                           int ranks, int experts, int capacity, int topk, int hidden, int rank) {
+    const c10::cuda::CUDAGuard guard(sym.device());
+    const auto p = layout(sym, ranks, experts, capacity, topk, hidden, rank);
+    check_tensor(y, sym, at::kBFloat16, "y");
+    TORCH_CHECK(topk == 6 && hidden % 256 == 0 &&
+                y.dim() == 2 && y.size(0) <= capacity && y.size(1) == hidden,
+                "invalid int8-partial receive shape");
+    const uint4* shared_ptr = nullptr;
+    if (shared_out.has_value()) {
+        check_tensor(*shared_out, sym, at::kBFloat16, "shared_out");
+        TORCH_CHECK(shared_out->sizes() == y.sizes(), "shared_out shape mismatch");
+        shared_ptr = reinterpret_cast<const uint4*>(shared_out->data_ptr());
+    }
+    if (y.size(0) > 0) {
+        receive_int8_partials_kernel<6><<<int(y.size(0)), 256, 0, at::cuda::getCurrentHIPStream()>>>(
+            (const uint8_t*)sym.data_ptr(), p, shared_ptr, routed_scale,
+            reinterpret_cast<uint4*>(y.data_ptr()));
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "W4A8 receive_int8_partials launch failed");
+    }
 }
 
 constexpr int PullCap = 4096;
@@ -784,12 +1221,14 @@ __global__ void __launch_bounds__(256) quant_down_int8_kernel(
     const int tid = threadIdx.x;
     const int wave = tid >> 6;
     const int lane = tid & 63;
-    __shared__ float s_wave_max[4];
+    __shared__ float s_wave_max[2][4];
 
     union U4BF16 { uint4 v; unsigned short b[8]; };
     union U4I8 { uint4 v; int8_t c[16]; };
 
-    for (int row = blockIdx.x; row < active; row += gridDim.x) {
+    int iter = 0;
+    for (int row = blockIdx.x; row < active; row += gridDim.x, ++iter) {
+        const int buf = iter & 1;
         const int64_t bf16_base = int64_t(row) * PullVecH + int64_t(tid) * 2;
         U4BF16 lo, hi;
         lo.v = down_bf16[bf16_base];
@@ -806,11 +1245,11 @@ __global__ void __launch_bounds__(256) quant_down_int8_kernel(
             tmax = fmaxf(tmax, fmaxf(fabsf(v0), fabsf(v1)));
         }
         tmax = pull_wave64_max(tmax);
-        if (lane == 0) s_wave_max[wave] = tmax;
+        if (lane == 0) s_wave_max[buf][wave] = tmax;
         __syncthreads();
 
-        float row_max = fmaxf(fmaxf(s_wave_max[0], s_wave_max[1]),
-                              fmaxf(s_wave_max[2], s_wave_max[3]));
+        float row_max = fmaxf(fmaxf(s_wave_max[buf][0], s_wave_max[buf][1]),
+                              fmaxf(s_wave_max[buf][2], s_wave_max[buf][3]));
         float scale = fmaxf(row_max * (1.0f / 127.0f), 1e-8f);
         float inv_scale = 1.0f / scale;
         if (tid < scale_stride) out_scales[int64_t(row) * scale_stride + tid] = scale;
@@ -823,7 +1262,6 @@ __global__ void __launch_bounds__(256) quant_down_int8_kernel(
             q.c[i] = static_cast<int8_t>(qi);
         }
         out_q_int8[int64_t(row) * PullVecI8 + tid] = q.v;
-        __syncthreads();
     }
 }
 
@@ -1169,7 +1607,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("capacity"), pybind11::arg("topk"), pybind11::arg("hidden"),
           pybind11::arg("rank"), pybind11::arg("vectorized"), pybind11::arg("padded_end") = std::nullopt);
     m.def("gather_routes", &gather_routes);
+    m.def("prepare_and_gather_routes", &prepare_and_gather_routes,
+          pybind11::arg("sym"), pybind11::arg("counts"), pybind11::arg("offsets"),
+          pybind11::arg("staged"), pybind11::arg("inverse"), pybind11::arg("route_weights"),
+          pybind11::arg("x"), pybind11::arg("scales"),
+          pybind11::arg("ranks"), pybind11::arg("experts"), pybind11::arg("capacity"),
+          pybind11::arg("topk"), pybind11::arg("hidden"), pybind11::arg("rank"),
+          pybind11::arg("alignment"), pybind11::arg("launch_capacity") = -1,
+          pybind11::arg("max_blocks") = 0);
     m.def("scatter_rank_partials", &scatter_rank_partials);
+    m.def("send_int8_partials", &send_int8_partials,
+          pybind11::arg("sym"), pybind11::arg("inverse"), pybind11::arg("route_weights"),
+          pybind11::arg("down"), pybind11::arg("ranks"), pybind11::arg("experts"),
+          pybind11::arg("capacity"), pybind11::arg("topk"), pybind11::arg("hidden"),
+          pybind11::arg("rank"), pybind11::arg("launch_capacity") = -1,
+          pybind11::arg("max_blocks") = 0);
+    m.def("receive_int8_partials", &receive_int8_partials,
+          pybind11::arg("sym"), pybind11::arg("y"), pybind11::arg("shared_out"),
+          pybind11::arg("routed_scale"), pybind11::arg("ranks"), pybind11::arg("experts"),
+          pybind11::arg("capacity"), pybind11::arg("topk"), pybind11::arg("hidden"),
+          pybind11::arg("rank"));
 #else
     m.def("scatter_routes", [](torch::Tensor sym, torch::Tensor routes, torch::Tensor y,
                                int ranks, int experts, int capacity, int topk, int hidden,
@@ -1179,6 +1636,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gemm", &megamoe_w4a8::m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc);
     m.def("gemm_int8_g32", &megamoe_w4a8::m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc_int8_g32);
     m.def("count_routes", &count_routes);
+    m.def("prepare_and_gather_routes", &prepare_and_gather_routes,
+          pybind11::arg("sym"), pybind11::arg("counts"), pybind11::arg("offsets"),
+          pybind11::arg("staged"), pybind11::arg("inverse"), pybind11::arg("route_weights"),
+          pybind11::arg("x"), pybind11::arg("scales"),
+          pybind11::arg("ranks"), pybind11::arg("experts"), pybind11::arg("capacity"),
+          pybind11::arg("topk"), pybind11::arg("hidden"), pybind11::arg("rank"),
+          pybind11::arg("alignment"), pybind11::arg("launch_capacity") = -1,
+          pybind11::arg("max_blocks") = 0);
     m.def("gather_routes", [](torch::Tensor sym, torch::Tensor offsets, torch::Tensor routes,
                             torch::Tensor indices, torch::Tensor x, torch::Tensor scale,
                             int ranks, int experts, int capacity, int topk, int hidden, int rank,
